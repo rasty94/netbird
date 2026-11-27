@@ -103,11 +103,11 @@ func (c *Client) handleSessionError(err error) error {
 
 	var e *ssh.ExitError
 	var em *ssh.ExitMissingError
-	if !errors.As(err, &e) && !errors.As(err, &em) {
-		return fmt.Errorf("session wait: %w", err)
+	if errors.As(err, &e) || errors.As(err, &em) {
+		return err
 	}
 
-	return nil
+	return fmt.Errorf("session wait: %w", err)
 }
 
 // restoreTerminal restores the terminal to its original state

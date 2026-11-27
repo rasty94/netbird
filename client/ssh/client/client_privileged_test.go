@@ -5,6 +5,7 @@ package client
 import (
 	"context"
 	"errors"
+	"os"
 	"runtime"
 	"strings"
 	"testing"
@@ -62,6 +63,42 @@ func TestSSHClient_CommandExecution(t *testing.T) {
 		_, err := client.ExecuteCommand(ctx, testCmd)
 		assert.NoError(t, err)
 	})
+}
+
+// A shell fed from a non-terminal stdin, as with `netbird ssh host <<EOF`, must report the
+// remote exit status instead of swallowing it.
+func TestSSHClient_OpenTerminalExitStatus(t *testing.T) {
+	if runtime.GOOS == "windows" && testutil.IsCI() {
+		t.Skip("Skipping Windows command execution tests in CI due to S4U authentication issues")
+	}
+
+	server, _, client := setupTestSSHServerAndClient(t)
+	t.Cleanup(func() {
+		assert.NoError(t, client.Close())
+		require.NoError(t, server.Stop())
+	})
+
+	stdinR, stdinW, err := os.Pipe()
+	require.NoError(t, err)
+	_, err = stdinW.WriteString("exit 3\n")
+	require.NoError(t, err)
+	require.NoError(t, stdinW.Close())
+
+	origStdin := os.Stdin
+	os.Stdin = stdinR
+	t.Cleanup(func() {
+		os.Stdin = origStdin
+		_ = stdinR.Close()
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	err = client.OpenTerminal(ctx)
+
+	var exitErr *cryptossh.ExitError
+	require.True(t, errors.As(err, &exitErr), "expected *ssh.ExitError, got %v", err)
+	assert.Equal(t, 3, exitErr.ExitStatus(), "remote exit status should be propagated")
 }
 
 func TestSSHClient_ContextCancellation(t *testing.T) {

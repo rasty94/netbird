@@ -606,6 +606,11 @@ func openSSHTerminal(ctx context.Context, c *sshclient.Client) error {
 			return nil
 		}
 
+		var exitErr *ssh.ExitError
+		if errors.As(err, &exitErr) {
+			os.Exit(exitErr.ExitStatus())
+		}
+
 		var exitMissingErr *ssh.ExitMissingError
 		if errors.As(err, &exitMissingErr) {
 			log.Debugf("Remote terminal exited without exit status: %v", err)
