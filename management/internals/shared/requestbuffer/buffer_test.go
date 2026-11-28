@@ -175,3 +175,122 @@ func TestUnserializedBufferOverlapsFetches(t *testing.T) {
 		assert.Equal(t, int32(2), maxRunning.Load())
 	})
 }
+
+func TestBufferSkipsFetchWhenAllCallersCanceled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var fetches atomic.Int32
+		buffer := New(context.Background(), "test", 100*time.Millisecond,
+			func(ctx context.Context, key string) (string, error) {
+				fetches.Add(1)
+				return key, nil
+			})
+
+		// A caller whose context is already canceled.
+		canceled, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := buffer.Get(canceled, "a")
+		assert.ErrorIs(t, err, context.Canceled)
+
+		// Two callers sharing a batch, both canceled before the window closes.
+		ctx, cancelBoth := context.WithCancel(context.Background())
+		var wg sync.WaitGroup
+		for range 2 {
+			wg.Go(func() {
+				_, err := buffer.Get(ctx, "b")
+				assert.ErrorIs(t, err, context.Canceled)
+			})
+		}
+		synctest.Wait()
+		cancelBoth()
+		wg.Wait()
+
+		time.Sleep(time.Second)
+		synctest.Wait()
+
+		assert.Equal(t, int32(0), fetches.Load(), "no fetch should run when every caller canceled")
+	})
+}
+
+func TestBufferFetchesForRemainingCaller(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var fetches atomic.Int32
+		buffer := New(context.Background(), "test", 100*time.Millisecond,
+			func(ctx context.Context, key string) (string, error) {
+				fetches.Add(1)
+				return key, nil
+			})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			_, err := buffer.Get(ctx, "account")
+			assert.ErrorIs(t, err, context.Canceled)
+		})
+		wg.Go(func() {
+			value, err := buffer.Get(context.Background(), "account")
+			assert.NoError(t, err)
+			assert.Equal(t, "account", value)
+		})
+		synctest.Wait()
+		cancel()
+		wg.Wait()
+
+		assert.Equal(t, int32(1), fetches.Load(), "the remaining caller should get one shared fetch")
+	})
+}
+
+func TestBufferKeepsWindowAfterCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var fetchedAt time.Time
+		buffer := New(context.Background(), "test", 100*time.Millisecond,
+			func(ctx context.Context, key string) (string, error) {
+				fetchedAt = time.Now()
+				return key, nil
+			})
+
+		// The first caller opens the window and cancels; a caller joining later
+		// must be served by the original window, not by a second timer.
+		start := time.Now()
+		ctx, cancel := context.WithCancel(context.Background())
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			_, err := buffer.Get(ctx, "account")
+			assert.ErrorIs(t, err, context.Canceled)
+		})
+		synctest.Wait()
+		cancel()
+		wg.Wait()
+
+		time.Sleep(50 * time.Millisecond)
+		_, err := buffer.Get(context.Background(), "account")
+		require.NoError(t, err)
+
+		assert.Equal(t, 100*time.Millisecond, fetchedAt.Sub(start), "fetch should run when the original window closes")
+	})
+}
+
+func TestBufferCancelDuringFetchKeepsLaterRequestsServed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		buffer := New(context.Background(), "test", 100*time.Millisecond,
+			func(ctx context.Context, key string) (string, error) {
+				time.Sleep(time.Second)
+				return key, nil
+			})
+
+		// Cancel after flush took the batch, while the fetch is running.
+		ctx, cancel := context.WithCancel(context.Background())
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			_, err := buffer.Get(ctx, "account")
+			assert.ErrorIs(t, err, context.Canceled)
+		})
+		time.Sleep(500 * time.Millisecond)
+		cancel()
+		wg.Wait()
+
+		// A later request must open a new window and be served.
+		value, err := buffer.Get(context.Background(), "account")
+		require.NoError(t, err)
+		assert.Equal(t, "account", value)
+	})
+}

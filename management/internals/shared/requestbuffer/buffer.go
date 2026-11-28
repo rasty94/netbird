@@ -5,6 +5,7 @@ package requestbuffer
 import (
 	"context"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -64,11 +65,13 @@ func (b *Buffer[T]) Get(ctx context.Context, key string) (T, error) {
 	ch := make(chan result[T], 1)
 
 	b.mu.Lock()
+	// The key stays present until flush, even when every waiter left, so its
+	// presence marks an armed timer.
+	_, armed := b.waiting[key]
 	b.waiting[key] = append(b.waiting[key], ch)
-	first := len(b.waiting[key]) == 1
 	b.mu.Unlock()
 
-	if first {
+	if !armed {
 		time.AfterFunc(b.interval, func() { b.flush(key) })
 	}
 
@@ -76,9 +79,22 @@ func (b *Buffer[T]) Get(ctx context.Context, key string) (T, error) {
 	case res := <-ch:
 		return res.value, res.err
 	case <-ctx.Done():
+		b.leave(key, ch)
 		var zero T
 		return zero, ctx.Err()
 	}
+}
+
+// leave drops a canceled caller from its batch so a batch nobody waits for
+// skips the fetch. A batch already taken by flush is left alone.
+func (b *Buffer[T]) leave(key string, ch chan result[T]) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	waiting, ok := b.waiting[key]
+	if !ok {
+		return
+	}
+	b.waiting[key] = slices.DeleteFunc(waiting, func(c chan result[T]) bool { return c == ch })
 }
 
 func (b *Buffer[T]) flush(key string) {
